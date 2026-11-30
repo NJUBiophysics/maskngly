@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -40,7 +40,9 @@ def read_fasta(path: Path) -> Iterator[Protein]:
                 continue
             if line.startswith(">"):
                 if identifier is not None:
-                    if (protein := _protein(identifier, "".join(parts), sites)) is not None:
+                    if (
+                        protein := _protein(identifier, "".join(parts), sites)
+                    ) is not None:
                         yield protein
                 header = line[1:]
                 name, separator, site_text = header.partition("Sites:")
@@ -103,22 +105,19 @@ def minmax(row: NDArray[np.floating]) -> NDArray[np.float64]:
     return (row.astype(np.float64) - minimum) / span
 
 
-def site_scores(matrix: NDArray[np.floating], position: int) -> tuple[float, float]:
-    """Original S/T-mask-at-N score and mean of both directional responses."""
-    size = len(matrix)
-    if matrix.ndim != 2 or matrix.shape != (size, size):
-        raise ValueError("Influence matrix must be square")
-    if position < 1 or position + 2 > size:
-        raise ValueError(f"Site {position} and its +2 partner exceed matrix bounds")
-    n_index = position - 1
-    partner_index = position + 1
-    st_at_n = float(minmax(matrix[partner_index])[n_index])
-    n_at_st = float(minmax(matrix[n_index])[partner_index])
-    return st_at_n, (st_at_n + n_at_st) / 2
+def site_score(
+    rows: Mapping[int, NDArray[np.float32]], index: int, *, paired: bool
+) -> float:
+    """Score a zero-based N index using rows keyed by zero-based mask position."""
+    partner = index + 2
+    st_at_n = float(minmax(rows[partner])[index])
+    if paired:
+        return (st_at_n + float(minmax(rows[index])[partner])) / 2
+    return st_at_n
 
 
 class InfluenceModel:
-    """Keep one ESM-2 model loaded while generating multiple matrices."""
+    """Keep one ESM-2 model loaded while evaluating masked sequences."""
 
     def __init__(self, device: str, batch_size: int) -> None:
         if batch_size < 1:
@@ -161,17 +160,18 @@ class InfluenceModel:
             )
         return result["representations"][33][:, 1 : length + 1].float().cpu().numpy()
 
-    def matrix(self, sequence: str) -> NDArray[np.float32]:
-        if len(sequence) > MAX_RESIDUES:
-            raise ValueError(
-                f"Model windows may contain at most {MAX_RESIDUES} residues"
+    def influence_rows(
+        self, sequence: str, indices: Sequence[int]
+    ) -> Iterator[tuple[int, NDArray[np.float32]]]:
+        """Yield distance rows for the requested zero-based mask positions."""
+        if not indices:
+            return
+        length = len(sequence)
+        baseline = self._embed([sequence], length)[0]
+        for start in range(0, len(indices), self.batch_size):
+            batch = indices[start : start + self.batch_size]
+            masked = [f"{sequence[:i]}<mask>{sequence[i + 1 :]}" for i in batch]
+            distances = np.linalg.norm(
+                self._embed(masked, length) - baseline[None, :, :], axis=2
             )
-        baseline = self._embed([sequence], len(sequence))[0]
-        matrix = np.empty((len(sequence), len(sequence)), dtype=np.float32)
-        for start in range(0, len(sequence), self.batch_size):
-            positions = range(start, min(start + self.batch_size, len(sequence)))
-            masked = [f"{sequence[:i]}<mask>{sequence[i + 1 :]}" for i in positions]
-            matrix[start : start + len(masked)] = np.linalg.norm(
-                self._embed(masked, len(sequence)) - baseline[None, :, :], axis=2
-            )
-        return matrix
+            yield from zip(batch, distances, strict=True)

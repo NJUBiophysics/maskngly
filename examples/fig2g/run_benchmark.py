@@ -6,20 +6,19 @@ import argparse
 import csv
 import re
 from collections import defaultdict
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.figure import Figure
-from numpy.typing import NDArray
 from sklearn.metrics import roc_auc_score, roc_curve
 
 from maskngly.core import (
     InfluenceModel,
     Protein,
-    minmax,
     read_fasta,
+    site_score,
     window,
 )
 
@@ -81,27 +80,6 @@ def read_windows(path: Path, expected: set[Site]) -> dict[Site, Window]:
     return windows
 
 
-def paired_scores(
-    model: InfluenceModel, sequence: str, positions: Sequence[int]
-) -> Iterator[float]:
-    """Evaluate the two rows used by MaskNGly's paired score."""
-    baseline = model._embed([sequence], len(sequence))[0]
-    indices = sorted(
-        {i for position in positions for i in (position - 1, position + 1)}
-    )
-    rows: dict[int, NDArray[np.float64]] = {}
-    for start in range(0, len(indices), model.batch_size):
-        batch = indices[start : start + model.batch_size]
-        masked = [f"{sequence[:i]}<mask>{sequence[i + 1 :]}" for i in batch]
-        distances = np.linalg.norm(
-            model._embed(masked, len(sequence)) - baseline[None, :, :], axis=2
-        )
-        rows.update((i, minmax(row)) for i, row in zip(batch, distances, strict=True))
-    for position in positions:
-        n, st = position - 1, position + 1
-        yield float((rows[st][n] + rows[n][st]) / 2)
-
-
 def predict(
     proteins: Sequence[Protein],
     labels: dict[str, dict[int, int]],
@@ -123,10 +101,12 @@ def predict(
                 subsequence = sequence[start - 1 : end]
             targets[start, subsequence].append((position, label))
         for (start, subsequence), sites in targets.items():
-            values = paired_scores(
-                model, subsequence, [pos - start + 1 for pos, _ in sites]
+            indices = sorted(
+                {i for pos, _ in sites for i in (pos - start, pos - start + 2)}
             )
-            for (position, label), value in zip(sites, values, strict=True):
+            rows = dict(model.influence_rows(subsequence, indices))
+            for position, label in sites:
+                value = site_score(rows, position - start, paired=True)
                 scores.append((accession, position, label, value))
         if number % 10 == 0 or number == len(proteins):
             print(f"Scored {number}/{len(proteins)} proteins", flush=True)

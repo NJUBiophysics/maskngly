@@ -2,13 +2,26 @@ import csv
 import io
 import tempfile
 import unittest
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import call, patch
 
 import numpy as np
+from numpy.typing import NDArray
 
 from maskngly.cli import analyze, main
+
+
+def matrix_rows(
+    matrix: NDArray[np.float32],
+) -> Callable[[str, Sequence[int]], Iterator[tuple[int, NDArray[np.float32]]]]:
+    def requested_rows(
+        _sequence: str, indices: Sequence[int]
+    ) -> Iterator[tuple[int, NDArray[np.float32]]]:
+        return ((index, matrix[index]) for index in indices)
+
+    return requested_rows
 
 
 class AnalysisTests(unittest.TestCase):
@@ -25,13 +38,13 @@ class AnalysisTests(unittest.TestCase):
             )
             stderr = io.StringIO()
             with patch("maskngly.cli.InfluenceModel") as model, redirect_stderr(stderr):
-                model.return_value.matrix.return_value = np.zeros(
-                    (6, 6), dtype=np.float32
+                model.return_value.influence_rows.side_effect = matrix_rows(
+                    np.zeros((6, 6), dtype=np.float32)
                 )
                 analyze(fasta, root / "scores.csv")
                 self.assertEqual(
-                    model.return_value.matrix.call_args_list,
-                    [call("ANVTAA"), call("NATAAA")],
+                    model.return_value.influence_rows.call_args_list,
+                    [call("ANVTAA", [3]), call("NATAAA", [2])],
                 )
             with (root / "scores.csv").open() as handle:
                 rows = list(csv.DictReader(handle))
@@ -75,30 +88,64 @@ class AnalysisTests(unittest.TestCase):
             matrix = np.zeros((11, 11), dtype=np.float32)
             matrix[3, 1] = 10
             matrix[8, 1] = 10
+            matrix[1, 3] = 5
+            matrix[6, 8] = 10
+            matrix[2, 1] = 4
+            matrix[1, 2] = 3
             with patch("maskngly.cli.InfluenceModel") as model:
-                model.return_value.matrix.return_value = matrix
+                influence_rows = model.return_value.influence_rows
+                influence_rows.side_effect = matrix_rows(matrix)
                 analyze(fasta, root / "scores.csv")
+                influence_rows.assert_called_once_with("ANVTAANVTAA", [3, 8])
                 self.assertFalse((root / "scores").exists())
                 with (root / "scores.csv").open() as handle:
                     rows = list(csv.DictReader(handle))
                 self.assertEqual([row["score"] for row in rows], ["1.0", "0.0"])
                 self.assertTrue(
-                    all(row["png_path"] == row["npy_path"] == "" for row in rows)
+                    all(row["png_path"] == row["npz_path"] == "" for row in rows)
                 )
-                analyze(fasta, root / "scores.csv", save_npy=True, save_png=True)
-                self.assertEqual(model.return_value.matrix.call_count, 2)
-            np.testing.assert_array_equal(
-                np.load(root / "scores/matrices/000000001.npy"), matrix
-            )
+                analyze(fasta, root / "paired.csv", mode="paired")
+                influence_rows.assert_called_with("ANVTAANVTAA", [1, 3, 6, 8])
+                with (root / "paired.csv").open() as handle:
+                    paired_rows = list(csv.DictReader(handle))
+                self.assertEqual([row["score"] for row in paired_rows], ["1.0", "0.5"])
+                with patch("maskngly.cli.plot_profile") as plot:
+                    analyze(fasta, root / "plots.csv", save_png=True, radius=1)
+                    influence_rows.assert_called_with(
+                        "ANVTAANVTAA", [0, 1, 2, 3, 5, 6, 7, 8]
+                    )
+                    for site, plot_call in zip(
+                        (1, 6), plot.call_args_list, strict=True
+                    ):
+                        row, column, position, _, start = plot_call.args
+                        np.testing.assert_array_equal(
+                            row, matrix[site, site - 1 : site + 2]
+                        )
+                        np.testing.assert_array_equal(
+                            column, matrix[site - 1 : site + 2, site]
+                        )
+                        self.assertEqual((position, start), (site + 1, site))
+                self.assertFalse((root / "plots/matrices").exists())
+                analyze(
+                    fasta,
+                    root / "scores.csv",
+                    mode="paired",
+                    save_npz=True,
+                    save_png=True,
+                )
+                influence_rows.assert_called_with("ANVTAANVTAA", range(11))
+            with np.load(root / "scores/matrices/000000001.npz") as archive:
+                np.testing.assert_array_equal(archive["matrix"], matrix)
             for number in (1, 2):
-                self.assertTrue(
-                    (root / f"scores/profiles/{number:09d}.png").exists()
-                )
+                self.assertTrue((root / f"scores/profiles/{number:09d}.png").exists())
             with (root / "scores.csv").open() as handle:
                 rows = list(csv.DictReader(handle))
             self.assertEqual(
-                [row["npy_path"] for row in rows],
-                ["scores/matrices/000000001.npy"] * 2,
+                [row["score"] for row in rows], [row["score"] for row in paired_rows]
+            )
+            self.assertEqual(
+                [row["npz_path"] for row in rows],
+                ["scores/matrices/000000001.npz"] * 2,
             )
             self.assertEqual(
                 [row["png_path"] for row in rows],
@@ -113,17 +160,31 @@ class AnalysisTests(unittest.TestCase):
             matrix = np.zeros((1022, 1022), dtype=np.float32)
             # Window begins at protein position 79; N maps to local position 1012.
             matrix[1013, 1011] = 10
-            with patch("maskngly.cli.InfluenceModel") as model:
-                model.return_value.matrix.return_value = matrix
-                analyze(fasta, root / "scores.csv", save_npy=True)
-            with (root / "scores.csv").open() as handle:
+            output = root / "scores.csv"
+            with (
+                patch("maskngly.cli.InfluenceModel") as model,
+                patch(
+                    "sys.argv",
+                    [
+                        "maskngly",
+                        "--input",
+                        str(fasta),
+                        "--output",
+                        str(output),
+                        "--save-npz",
+                    ],
+                ),
+            ):
+                model.return_value.influence_rows.side_effect = matrix_rows(matrix)
+                main()
+            with output.open() as handle:
                 row = next(csv.DictReader(handle))
             self.assertEqual(
                 (row["position"], row["window_start"], row["score"]),
                 ("1090", "79", "1.0"),
             )
-            self.assertEqual(row["npy_path"], "scores/matrices/000000001.npy")
-            self.assertTrue((root / row["npy_path"]).exists())
+            self.assertEqual(row["npz_path"], "scores/matrices/000000001.npz")
+            self.assertTrue((root / row["npz_path"]).exists())
 
     def test_punctuated_identifiers_and_numeric_exports(self) -> None:
         identifiers = (
@@ -140,21 +201,20 @@ class AnalysisTests(unittest.TestCase):
             output = root / "results" / "my-analysis.csv"
             matrix = np.arange(36, dtype=np.float32).reshape(6, 6)
             with patch("maskngly.cli.InfluenceModel") as model:
-                model.return_value.matrix.return_value = matrix
-                analyze(fasta, output, save_npy=True, save_png=True)
+                model.return_value.influence_rows.side_effect = matrix_rows(matrix)
+                analyze(fasta, output, save_npz=True, save_png=True)
             with output.open() as handle:
                 rows = list(csv.DictReader(handle))
             self.assertEqual([row["protein_id"] for row in rows], list(identifiers))
             for number, row in enumerate(rows, 1):
                 self.assertEqual(
-                    row["npy_path"], f"my-analysis/matrices/{number:09d}.npy"
+                    row["npz_path"], f"my-analysis/matrices/{number:09d}.npz"
                 )
                 self.assertEqual(
                     row["png_path"], f"my-analysis/profiles/{number:09d}.png"
                 )
-                np.testing.assert_array_equal(
-                    np.load(output.parent / row["npy_path"]), matrix
-                )
+                with np.load(output.parent / row["npz_path"]) as archive:
+                    np.testing.assert_array_equal(archive["matrix"], matrix)
                 self.assertTrue((output.parent / row["png_path"]).exists())
 
     def test_empty_identifier_is_rejected(self) -> None:

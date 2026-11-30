@@ -51,13 +51,16 @@ The example contains the 193-residue human erythropoietin precursor ([UniProt P0
 uv run maskngly --mode paired --input examples/P01588.fasta --output outputs/scores.csv
 ```
 
-The CLI computes a full co-evolutionary coupling matrix for each analyzed sequence window, including when you request only a CSV. Use `--save-npy` to write those matrices as `.npy` files and `--save-png` to export a profile for each candidate site.
+CSV-only runs compute the mask rows needed for scoring. Use `--save-png` to
+export a profile for each candidate site. This also evaluates the masks in each
+profile's residue range. Use `--save-npz` to compute and export full
+co-evolutionary coupling matrices.
 
 ```bash
-uv run maskngly --mode paired --input examples/P01588.fasta --output outputs/scores.csv --save-npy --save-png 
+uv run maskngly --mode paired --input examples/P01588.fasta --output outputs/scores.csv --save-npz --save-png
 ```
 
-With this output path, matrices are saved under `outputs/scores/matrices/` and profiles under `outputs/scores/profiles/`, using numeric filenames such as `000000001.npy` and `000000001.png`. CSV columns `npy_path` and `png_path` are relative to the CSV directory and are empty when the corresponding export is disabled. Sites in the same sequence window share one matrix file. Profile axes use 1-based protein positions. `--radius` controls the profile window (default: 50 residues).
+With this output path, matrices are saved under `outputs/scores/matrices/` and profiles under `outputs/scores/profiles/`, using numeric filenames such as `000000001.npz` and `000000001.png`. Each archive stores the array under the `matrix` key. CSV columns `npz_path` and `png_path` are relative to the CSV directory and are empty when the corresponding export is disabled. Sites in the same sequence window share one matrix file. Profile axes use 1-based protein positions. `--radius` controls the profile window (default: 50 residues).
 
 
 This demo takes 28.30 seconds wall time on a M4 Pro MacBook CPU for inference. ESM weights are downloaded when running inference for the first time, it's about 2.5G so actual run time depends mainly on network situation.
@@ -65,10 +68,10 @@ This demo takes 28.30 seconds wall time on a M4 Pro MacBook CPU for inference. E
 __Expected outputs (csv)__
 
 ```csv
-protein_id,position,motif,score,prediction,window_start,png_path,npy_path
-P01588,51,NIT,0.7497142055541952,1,1,scores/profiles/000000001.png,scores/matrices/000000001.npy
-P01588,65,NIT,0.8002413310333022,1,1,scores/profiles/000000002.png,scores/matrices/000000001.npy
-P01588,110,NSS,0.761004865831505,1,1,scores/profiles/000000003.png,scores/matrices/000000001.npy
+protein_id,position,motif,score,prediction,window_start,png_path,npz_path
+P01588,51,NIT,0.7497142055541952,1,1,scores/profiles/000000001.png,scores/matrices/000000001.npz
+P01588,65,NIT,0.8002413310333022,1,1,scores/profiles/000000002.png,scores/matrices/000000001.npz
+P01588,110,NSS,0.761004865831505,1,1,scores/profiles/000000003.png,scores/matrices/000000001.npz
 ```
 
 FASTA identifiers are the first whitespace-delimited token after `>` and are preserved exactly in the CSV `protein_id` column, including punctuation. Headers may specify candidate N positions as `Sites: 51,65,110`; otherwise N-X-S/T sites are detected automatically. Sequences over 1,022 residues use a model-sized window around each candidate site.
