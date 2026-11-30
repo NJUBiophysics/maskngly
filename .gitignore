@@ -8,3 +8,4 @@ dist/
 outputs/
 *.npy
 *.png
+!examples/fig2g/results/*.png
