@@ -51,13 +51,16 @@ The example contains the 193-residue human erythropoietin precursor ([UniProt P0
 uv run maskngly --mode paired --input examples/P01588.fasta --output outputs/scores.csv
 ```
 
-Each run computes co-evolutionary coupling matrices and writes site scores to the CSV. Add `--save-npy` to retain the matrices and `--save-png` to export a profile for each candidate site:
+CSV-only runs compute the mask rows needed for scoring. Use `--save-png` to
+export a profile for each candidate site. This also evaluates the masks in each
+profile's residue range. Use `--save-npz` to compute and export full
+co-evolutionary coupling matrices.
 
 ```bash
-uv run maskngly --mode paired --input examples/P01588.fasta --output outputs/scores.csv --save-npy --save-png 
+uv run maskngly --mode paired --input examples/P01588.fasta --output outputs/scores.csv --save-npz --save-png
 ```
 
-With this output path, matrices are saved under `outputs/scores/matrices/` and profiles under `outputs/scores/profiles/`, using numeric filenames such as `000000001.npy` and `000000001.png`. CSV columns `npy_path` and `png_path` are relative to the CSV directory and are empty when the corresponding export is disabled. Sites in the same sequence window share one matrix file. Profile axes use 1-based protein positions. `--radius` controls the profile window (default: 50 residues).
+With this output path, matrices are saved under `outputs/scores/matrices/` and profiles under `outputs/scores/profiles/`, using numeric filenames such as `000000001.npz` and `000000001.png`. Each archive stores the array under the `matrix` key. CSV columns `npz_path` and `png_path` are relative to the CSV directory and are empty when the corresponding export is disabled. Sites in the same sequence window share one matrix file. Profile axes use 1-based protein positions. `--radius` controls the profile window (default: 50 residues).
 
 
 This demo takes 28.30 seconds wall time on a M4 Pro MacBook CPU for inference. ESM weights are downloaded when running inference for the first time, it's about 2.5G so actual run time depends mainly on network situation.
@@ -65,10 +68,10 @@ This demo takes 28.30 seconds wall time on a M4 Pro MacBook CPU for inference. E
 __Expected outputs (csv)__
 
 ```csv
-rotein_id,position,motif,score,prediction,window_start,png_path,npy_path
-P01588,51,NIT,0.7497142055541952,1,1,P01588-paired-timed/profiles/000000001.png,P01588-paired-timed/matrices/000000001.npy
-P01588,65,NIT,0.8002413310333022,1,1,P01588-paired-timed/profiles/000000002.png,P01588-paired-timed/matrices/000000001.npy
-P01588,110,NSS,0.761004865831505,1,1,P01588-paired-timed/profiles/000000003.png,P01588-paired-timed/matrices/000000001.npy
+protein_id,position,motif,score,prediction,window_start,png_path,npz_path
+P01588,51,NIT,0.7497142055541952,1,1,scores/profiles/000000001.png,scores/matrices/000000001.npz
+P01588,65,NIT,0.8002413310333022,1,1,scores/profiles/000000002.png,scores/matrices/000000001.npz
+P01588,110,NSS,0.761004865831505,1,1,scores/profiles/000000003.png,scores/matrices/000000001.npz
 ```
 
 FASTA identifiers are the first whitespace-delimited token after `>` and are preserved exactly in the CSV `protein_id` column, including punctuation. Headers may specify candidate N positions as `Sites: 51,65,110`; otherwise N-X-S/T sites are detected automatically. Sequences over 1,022 residues use a model-sized window around each candidate site.
@@ -82,4 +85,51 @@ Add `--labels labels.csv` to write fixed-threshold and Youden-threshold metrics 
 Run `uv run maskngly --help` for all options and `uv build` to build distribution archives.
 
 ## Reproduction instructions
-Scripts for reproduction are located https://box.nju.edu.cn/d/7aa0a97985b3492eaa09/?p=%2F&mode=list
+
+[Data and scripts for reproducing the preprint](https://box.nju.edu.cn/d/7aa0a97985b3492eaa09/?p=%2F&mode=list)
+
+### Fig. 2g benchmark
+
+From the repository root, run MaskNGly on the human N-GlyDE independent test set. Use `--device cpu` for CPU inference.
+
+```bash
+uv run --extra inference --extra plot --extra evaluation python examples/fig2g/run_benchmark.py \
+  --input examples/fig2g/nglyde_test.fasta \
+  --windows examples/fig2g/windows.csv \
+  --output outputs/fig2g \
+  --device cuda
+```
+
+The FASTA labels 169 positive and 277 negative sites using 1-based positions in
+headers such as `>ACCESSION Positive: 110,1869 Negative: 76,198`. Either list
+can be empty. The window CSV defines the exact 1-based start and length for each
+site, including windows longer than the CLI's 1,022-residue limit. The benchmark
+computes only the mask rows needed for paired scoring.
+
+The script writes `site_scores.csv`, `score_distribution.png`, and
+`roc_curve.png`, plus SVG versions of both figures. The expected ROC AUC is
+**0.940**. [Reference scores and figures](examples/fig2g/results) ·
+[Benchmark data and reproduction materials](https://box.nju.edu.cn/d/7aa0a97985b3492eaa09/?p=%2Fdata%2Ffig2g%2F&mode=list)
+
+## Citation
+
+If you use MaskNGly, please cite the bioRxiv preprint.
+
+Xiao Zhou, Xingyue Guan, Yao Zhou, Jie Wang, Zhiyu Peng, Weitong Ren, Wei Wang,
+Ran Xie, and Wenfei Li. Omics-scale decoding of protein *N*-glycosylation using
+protein language model embeddings. bioRxiv 2026.11.02.763593.
+[DOI 10.64898/2026.11.02.763593](https://doi.org/10.64898/2026.11.02.763593)
+
+```bibtex
+@article{Zhou2026.11.02.763593,
+  author = {Zhou, Xiao and Guan, Xingyue and Zhou, Yao and Wang, Jie
+            and Peng, Zhiyu and Ren, Weitong and Wang, Wei and Xie, Ran
+            and Li, Wenfei},
+  title = {Omics-scale decoding of protein {N}-glycosylation using protein language model embeddings},
+  journal = {bioRxiv},
+  year = {2026},
+  elocation-id = {2026.11.02.763593},
+  doi = {10.64898/2026.11.02.763593},
+  url = {https://doi.org/10.64898/2026.11.02.763593}
+}
+```

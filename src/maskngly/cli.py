@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import argparse
 import csv
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import numpy as np
 from numpy.typing import NDArray
 
-from .core import MAX_RESIDUES, InfluenceModel, read_fasta, site_scores, window
+from .core import MAX_RESIDUES, InfluenceModel, read_fasta, site_score, window
 
 
 def analyze(
@@ -19,7 +20,7 @@ def analyze(
     batch_size: int = 8,
     mode: str = "st",
     threshold: float = 0.5,
-    save_npy: bool = False,
+    save_npz: bool = False,
     save_png: bool = False,
     radius: int = 50,
 ) -> None:
@@ -38,29 +39,62 @@ def analyze(
     rows: list[dict[str, str | int | float]] = []
     artifacts = output.parent / output.stem
     matrix_count = 0
+    paired = mode == "paired"
     for protein in proteins:
         targets: dict[tuple[int, str], list[int]] = {}
-        if len(protein.sequence) <= MAX_RESIDUES:
-            targets[(1, protein.sequence)] = list(protein.sites)
-        else:
-            for position in protein.sites:
-                targets.setdefault(window(protein.sequence, position), []).append(
-                    position
-                )
+        for position in protein.sites:
+            targets.setdefault(window(protein.sequence, position), []).append(position)
+        if save_npz and not targets and len(protein.sequence) <= MAX_RESIDUES:
+            targets[(1, protein.sequence)] = []
         for (start, sequence), positions in targets.items():
             if model is None:
                 model = InfluenceModel(device, batch_size)
-            matrix = model.matrix(sequence)
-            matrix_count += 1
-            matrix_path = artifacts / "matrices" / f"{matrix_count:09d}.npy"
-            if save_npy:
+            length = len(sequence)
+            sites = {position - start for position in positions}
+            required_rows = {site + 2 for site in sites}
+            if paired or save_png:
+                required_rows.update(sites)
+
+            # Keep only the column segment used by each plot.
+            profile_columns: dict[int, tuple[int, NDArray[np.float32]]] = {}
+            profile_masks: dict[int, list[int]] = defaultdict(list)
+            if save_png:
+                for site in sites:
+                    left = max(0, site - radius)
+                    right = min(length, site + radius + 1)
+                    profile_columns[site] = (left, np.empty(right - left, np.float32))
+                    for index in range(left, right):
+                        profile_masks[index].append(site)
+
+            matrix = np.empty((length, length), np.float32) if save_npz else None
+            indices = (
+                range(length)
+                if save_npz
+                else sorted(required_rows | profile_masks.keys())
+            )
+            score_rows: dict[int, NDArray[np.float32]] = {}
+            for index, row in model.influence_rows(sequence, indices):
+                if matrix is not None:
+                    matrix[index] = row
+                if index in required_rows:
+                    score_rows[index] = (
+                        matrix[index] if matrix is not None else row.copy()
+                    )
+                for site in profile_masks.get(index, ()):
+                    left, column = profile_columns[site]
+                    column[index - left] = row[site]
+
+            matrix_relative = ""
+            if matrix is not None:
+                matrix_count += 1
+                matrix_path = artifacts / "matrices" / f"{matrix_count:09d}.npz"
                 matrix_path.parent.mkdir(parents=True, exist_ok=True)
-                np.save(matrix_path, matrix)
+                np.savez_compressed(matrix_path, matrix=matrix)
+                matrix_relative = matrix_path.relative_to(output.parent).as_posix()
             for position in positions:
                 profile_path = artifacts / "profiles" / f"{len(rows) + 1:09d}.png"
-                local_position = position - start + 1
-                st, paired = site_scores(matrix, local_position)
-                value = st if mode == "st" else paired
+                site = position - start
+                value = site_score(score_rows, site, paired=paired)
                 rows.append(
                     {
                         "protein_id": protein.identifier,
@@ -74,20 +108,17 @@ def analyze(
                             if save_png
                             else ""
                         ),
-                        "npy_path": (
-                            matrix_path.relative_to(output.parent).as_posix()
-                            if save_npy
-                            else ""
-                        ),
+                        "npz_path": matrix_relative,
                     }
                 )
                 if save_png:
+                    left, column = profile_columns[site]
                     plot_profile(
-                        matrix,
-                        local_position,
-                        radius,
+                        score_rows[site][left : left + len(column)],
+                        column,
+                        position,
                         profile_path,
-                        start,
+                        start + left,
                     )
     _write_csv(
         output,
@@ -100,7 +131,7 @@ def analyze(
             "prediction",
             "window_start",
             "png_path",
-            "npy_path",
+            "npz_path",
         ],
     )
     print(f"Wrote {len(rows)} site scores to {output}")
@@ -187,11 +218,11 @@ def evaluate(
 
 
 def plot_profile(
-    matrix: NDArray[np.float32],
+    row: NDArray[np.float32],
+    column: NDArray[np.float32],
     position: int,
-    radius: int,
     output: Path,
-    window_start: int,
+    start: int,
 ) -> None:
     try:
         import matplotlib
@@ -200,25 +231,15 @@ def plot_profile(
         import matplotlib.pyplot as plt
     except ImportError as error:
         raise RuntimeError("Install the plot extra: uv sync --extra plot") from error
-    if (
-        matrix.ndim != 2
-        or matrix.shape[0] != matrix.shape[1]
-        or not 1 <= position <= len(matrix)
-    ):
-        raise ValueError("Position must be inside a square influence matrix")
-    start = max(0, position - 1 - radius)
-    end = min(len(matrix), position + radius)
-    x = np.arange(start + window_start, end + window_start)
+    x = np.arange(start, start + len(row))
     fig, axis = plt.subplots(figsize=(8, 4))
-    axis.plot(
-        x, matrix[position - 1, start:end], label="Mask site; response across sequence"
-    )
+    axis.plot(x, row, label="Mask site; response across sequence")
     axis.plot(
         x,
-        matrix[start:end, position - 1],
+        column,
         label="Mask across sequence; response at site",
     )
-    axis.axvline(position + window_start - 1, color="darkorange", linestyle="--")
+    axis.axvline(position, color="darkorange", linestyle="--")
     axis.set(xlabel="Residue position", ylabel="Embedding change (L2)")
     axis.legend()
     fig.tight_layout()
@@ -236,7 +257,9 @@ def main() -> None:
     parser.add_argument("--input", type=Path, required=True, help="Protein FASTA file")
     parser.add_argument("--output", type=Path, required=True, help="Site scores CSV")
     parser.add_argument(
-        "--save-npy", action="store_true", help="Save computed influence matrices"
+        "--save-npz",
+        action="store_true",
+        help="Compute and archive full influence matrices",
     )
     parser.add_argument(
         "--save-png", action="store_true", help="Save one profile per candidate site"
@@ -258,7 +281,7 @@ def main() -> None:
             batch_size=args.batch_size,
             mode=args.mode,
             threshold=args.threshold,
-            save_npy=args.save_npy,
+            save_npz=args.save_npz,
             save_png=args.save_png,
             radius=args.radius,
         )

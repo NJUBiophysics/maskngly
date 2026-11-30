@@ -7,4 +7,6 @@ dist/
 .ruff_cache/
 outputs/
 *.npy
+*.npz
 *.png
+!examples/fig2g/results/*.png
